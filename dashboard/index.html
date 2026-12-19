@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Goldfish Board</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --text: #151921;
+      --muted: #5d6675;
+      --border: #dfe3ea;
+      --accent: #e06d2c;
+      --active: #1f7a4c;
+      --stalled: #a15c07;
+      --blocked: #b42318;
+      --waiting: #3559b8;
+      --done: #5d6675;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111419;
+        --surface: #181c23;
+        --text: #edf0f5;
+        --muted: #9aa3b2;
+        --border: #2a313c;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
+    h1 span { color: var(--accent); }
+    .meta { color: var(--muted); font-size: 13px; }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    select, input {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    th, td {
+      text-align: left;
+      padding: 11px 12px;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+      vertical-align: top;
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    tr:last-child td { border-bottom: none; }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      color: #fff;
+    }
+    .pill.Active { background: var(--active); }
+    .pill.Stalled { background: var(--stalled); }
+    .pill.Blocked { background: var(--blocked); }
+    .pill.Waiting { background: var(--waiting); }
+    .pill.Done { background: var(--done); }
+    .empty { padding: 32px; text-align: center; color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1><span>goldfish</span> board</h1>
+      <div class="meta" id="meta">Loading...</div>
+    </header>
+    <div class="controls">
+      <input id="search" type="search" placeholder="Filter project, machine, AI, next step">
+      <select id="statusFilter">
+        <option value="open">Open items</option>
+        <option value="all">All items</option>
+        <option value="Blocked">Blocked</option>
+        <option value="Active">Active</option>
+        <option value="Waiting">Waiting</option>
+        <option value="Stalled">Stalled</option>
+        <option value="Done">Done</option>
+      </select>
+      <select id="machineFilter"><option value="">All machines</option></select>
+      <select id="aiFilter"><option value="">All AIs</option></select>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Status</th>
+          <th>Project</th>
+          <th>Machine</th>
+          <th>AI</th>
+          <th>Location</th>
+          <th>Next Step</th>
+          <th>Last Touched</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <script>
+    const order = { Blocked: 0, Active: 1, Waiting: 2, Stalled: 3, Done: 4 };
+    let allItems = [];
+
+    function esc(s) {
+      return String(s || "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    function fillSelect(el, values, label) {
+      const current = el.value;
+      const unique = [...new Set(values.filter(Boolean))].sort();
+      el.innerHTML = `<option value="">${label}</option>` + unique.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+      el.value = unique.includes(current) ? current : "";
+    }
+
+    function render() {
+      const q = document.getElementById("search").value.toLowerCase();
+      const st = document.getElementById("statusFilter").value;
+      const m = document.getElementById("machineFilter").value;
+      const a = document.getElementById("aiFilter").value;
+
+      const filtered = allItems.filter(p => {
+        if (st === "open" && p.status === "Done") return false;
+        if (st !== "open" && st !== "all" && p.status !== st) return false;
+        if (m && p.machine !== m) return false;
+        if (a && p.ai !== a) return false;
+        if (q) {
+          const blob = [p.project, p.machine, p.ai, p.location, p.next_step, p.blocker].join(" ").toLowerCase();
+          if (!blob.includes(q)) return false;
+        }
+        return true;
+      }).sort((x, y) => (order[x.status] ?? 5) - (order[y.status] ?? 5) || (x.project || "").localeCompare(y.project || ""));
+
+      const tbody = document.getElementById("rows");
+      if (!filtered.length) {
+        tbody.innerHTML = `<tr><td colspan="7" class="empty">No matching projects.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = filtered.map(p => `
+        <tr>
+          <td><span class="pill ${esc(p.status)}">${esc(p.status)}</span></td>
+          <td><strong>${esc(p.project)}</strong></td>
+          <td class="mono">${esc(p.machine)}</td>
+          <td>${esc(p.ai)}</td>
+          <td class="mono">${esc(p.location)}</td>
+          <td>${esc(p.next_step)}${p.blocker ? ` (blocker: ${esc(p.blocker)})` : ""}</td>
+          <td class="mono">${esc(p.last_touched)}</td>
+        </tr>
+      `).join("");
+    }
+
+    async function load() {
+      try {
+        const res = await fetch("/api/state", { cache: "no-store" });
+        const data = await res.json();
+        allItems = Object.values(data.projects || {});
+        document.getElementById("meta").textContent = `${allItems.length} tracked | updated ${data.updated_at || "never"}`;
+        fillSelect(document.getElementById("machineFilter"), allItems.map(x => x.machine), "All machines");
+        fillSelect(document.getElementById("aiFilter"), allItems.map(x => x.ai), "All AIs");
+        render();
+      } catch (err) {
+        document.getElementById("meta").textContent = "Run goldfish serve to load /api/state";
+      }
+    }
+
+    ["search", "statusFilter", "machineFilter", "aiFilter"].forEach(id => {
+      document.getElementById(id).addEventListener("input", render);
+      document.getElementById(id).addEventListener("change", render);
+    });
+    load();
+    setInterval(load, 30000);
+  </script>
+</body>
+</html>

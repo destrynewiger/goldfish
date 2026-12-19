@@ -1,0 +1,12 @@
+{
+  "machine_name": "auto",
+  "scan_dirs": [
+    "~/dev",
+    "~/dev/personal",
+    "~/dev/byteport",
+    "~/projects"
+  ],
+  "stale_days": 5,
+  "port": 4747,
+  "sync_repo": ""
+}

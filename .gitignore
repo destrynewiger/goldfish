@@ -1,0 +1,6 @@
+state.json
+config.json
+*.log
+.DS_Store
+__pycache__/
+*.pyc

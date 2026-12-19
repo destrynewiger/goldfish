@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Goldfish: zero-dependency local project tracker and terminal prompt badge."""
+
+import argparse
+import datetime
+import http.server
+import json
+import os
+import socket
+import socketserver
+import subprocess
+import sys
+from pathlib import Path
+
+CONFIG_DIR = Path.home() / ".config" / "goldfish"
+CONFIG_PATH = CONFIG_DIR / "config.json"
+STATE_PATH = CONFIG_DIR / "state.json"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DASHBOARD_PATH = REPO_ROOT / "dashboard" / "index.html"
+
+DEFAULT_CONFIG = {
+    "machine_name": "auto",
+    "scan_dirs": ["~/dev", "~/dev/personal", "~/dev/byteport", "~/projects"],
+    "stale_days": 5,
+    "port": 4747,
+    "sync_repo": "",
+}
+
+
+def load_config():
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            merged = dict(DEFAULT_CONFIG)
+            merged.update(data)
+            return merged
+        except json.JSONDecodeError:
+            pass
+    return dict(DEFAULT_CONFIG)
+
+
+def get_machine_name(cfg):
+    name = cfg.get("machine_name", "auto")
+    if name and name != "auto":
+        return name
+    return socket.gethostname().split(".")[0]
+
+
+def load_state():
+    if STATE_PATH.exists():
+        try:
+            return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            pass
+    return {"updated_at": "", "projects": {}}
+
+
+def save_state(state):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    state["updated_at"] = datetime.date.today().isoformat()
+    STATE_PATH.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def run_git(repo_path, args):
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_path)] + args,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        return out.strip()
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+
+def scan_repos(cfg):
+    state = load_state()
+    machine = get_machine_name(cfg)
+    today = datetime.date.today()
+    stale_days = int(cfg.get("stale_days", 5))
+    found = 0
+
+    for raw_dir in cfg.get("scan_dirs", []):
+        base = Path(os.path.expanduser(raw_dir))
+        if not base.exists() or not base.is_dir():
+            continue
+        candidates = [base] if (base / ".git").exists() else list(base.iterdir())
+        for path in candidates:
+            if not path.is_dir() or not (path / ".git").exists():
+                continue
+            found += 1
+            branch = run_git(path, ["rev-parse", "--abbrev-ref", "HEAD"]) or "detached"
+            dirty = len([line for line in run_git(path, ["status", "--porcelain"]).splitlines() if line.strip()])
+            last_commit_iso = run_git(path, ["log", "-1", "--format=%cs"]) or today.isoformat()
+            remote = run_git(path, ["config", "--get", "remote.origin.url"]) or str(path)
+
+            try:
+                last_date = datetime.date.fromisoformat(last_commit_iso)
+                days_ago = (today - last_date).days
+            except ValueError:
+                days_ago = 0
+
+            key = f"{machine}:{path.name}"
+            existing = state["projects"].get(key, {})
+            status = existing.get("status", "Active")
+            if status in ("Active", "Stalled"):
+                status = "Stalled" if days_ago >= stale_days else "Active"
+
+            state["projects"][key] = {
+                "project": path.name,
+                "status": status,
+                "machine": machine,
+                "ai": existing.get("ai", "unknown"),
+                "location": f"{remote} ({branch})" if remote else f"{path} ({branch})",
+                "branch": branch,
+                "dirty_files": dirty,
+                "next_step": existing.get("next_step", "Review uncommitted changes" if dirty else "Set next step"),
+                "last_touched": last_commit_iso,
+                "blocker": existing.get("blocker", ""),
+            }
+
+    save_state(state)
+    print(f"goldfish: scanned {found} git repo(s) on {machine}")
+
+
+def cmd_set(args):
+    cfg = load_config()
+    state = load_state()
+    machine = args.machine or get_machine_name(cfg)
+    today = datetime.date.today().isoformat()
+    key = f"{machine}:{args.project}"
+    existing = state["projects"].get(key, {})
+
+    state["projects"][key] = {
+        "project": args.project,
+        "status": args.status or existing.get("status", "Active"),
+        "machine": machine,
+        "ai": args.ai or existing.get("ai", "unknown"),
+        "location": args.location or existing.get("location", "unknown"),
+        "branch": existing.get("branch", ""),
+        "dirty_files": existing.get("dirty_files", 0),
+        "next_step": args.next or existing.get("next_step", "Set next step"),
+        "last_touched": args.date or today,
+        "blocker": args.blocker if args.blocker is not None else existing.get("blocker", ""),
+    }
+    save_state(state)
+    p = state["projects"][key]
+    print(
+        f"[GOLDFISH] project={p['project']} | status={p['status']} | machine={p['machine']} | "
+        f"ai={p['ai']} | loc={p['location']} | next={p['next_step']} | updated={p['last_touched']}"
+    )
+
+
+def cmd_prompt():
+    cwd = Path.cwd()
+    repo_root = run_git(cwd, ["rev-parse", "--show-toplevel"])
+    if repo_root:
+        name = Path(repo_root).name
+        branch = run_git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]) or "detached"
+        dirty = len([l for l in run_git(cwd, ["status", "--porcelain"]).splitlines() if l.strip()])
+        mark = "*" if dirty else ""
+        print(f"goldfish:{name}:{branch}{mark}")
+    else:
+        print("goldfish")
+
+
+def cmd_board(args):
+    state = load_state()
+    items = list(state.get("projects", {}).values())
+    if not args.all:
+        items = [p for p in items if p.get("status") != "Done"]
+
+    order = {"Blocked": 0, "Active": 1, "Waiting": 2, "Stalled": 3, "Done": 4}
+    items.sort(key=lambda p: (order.get(p.get("status", "Active"), 5), p.get("project", "")))
+
+    if not items:
+        print("No tracked projects yet. Run `goldfish scan` or `goldfish set --project ...`.")
+        return
+
+    counts = {}
+    for p in items:
+        st = p.get("status", "Active")
+        counts[st] = counts.get(st, 0) + 1
+    summary = " | ".join(f"{v} {k}" for k, v in counts.items())
+    print(summary)
+    print("")
+    print("| Status | Project | Machine | AI | Location | Next Step | Last Touched |")
+    print("| --- | --- | --- | --- | --- | --- | --- |")
+    for p in items:
+        print(
+            f"| {p.get('status','')} | {p.get('project','')} | {p.get('machine','')} | "
+            f"{p.get('ai','')} | {p.get('location','')} | {p.get('next_step','')} | {p.get('last_touched','')} |"
+        )
+
+
+def cmd_serve(args):
+    cfg = load_config()
+    port = args.port or int(cfg.get("port", 4747))
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path in ("/", "/index.html"):
+                if not DASHBOARD_PATH.exists():
+                    self.send_error(404, "dashboard/index.html not found")
+                    return
+                body = DASHBOARD_PATH.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/api/state":
+                body = json.dumps(load_state()).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_error(404, "Not found")
+
+        def log_message(self, fmt, *a):
+            pass
+
+    with socketserver.TCPServer(("127.0.0.1", port), Handler) as httpd:
+        print(f"goldfish dashboard listening on localhost port {port}")
+        httpd.serve_forever()
+
+
+def cmd_sync(args):
+    cfg = load_config()
+    sync_dir = cfg.get("sync_repo", "")
+    if not sync_dir:
+        print("No sync_repo set in ~/.config/goldfish/config.json. Skipping sync.")
+        return
+    sync_path = Path(os.path.expanduser(sync_dir))
+    if not (sync_path / ".git").exists():
+        print(f"sync_repo is not a git repo: {sync_path}")
+        sys.exit(1)
+    subprocess.check_call(["git", "-C", str(sync_path), "pull", "--rebase", "--autostash"])
+    target = sync_path / f"state-{get_machine_name(cfg)}.json"
+    if STATE_PATH.exists():
+        target.write_text(STATE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    subprocess.check_call(["git", "-C", str(sync_path), "add", target.name])
+    status = run_git(sync_path, ["status", "--porcelain"])
+    if status:
+        subprocess.check_call(["git", "-C", str(sync_path), "commit", "-m", f"goldfish: sync {get_machine_name(cfg)}"])
+        subprocess.check_call(["git", "-C", str(sync_path), "push"])
+    print(f"goldfish: synced {target.name}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="goldfish", description="Cross-machine, cross-AI project tracker")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("scan", help="Scan configured directories for git repos")
+    sub.add_parser("prompt", help="Output compact terminal prompt badge")
+
+    p_board = sub.add_parser("board", help="Print Markdown status board")
+    p_board.add_argument("--all", action="store_true", help="Include Done items")
+
+    p_set = sub.add_parser("set", help="Log or update a project checkpoint")
+    p_set.add_argument("--project", required=True)
+    p_set.add_argument("--status", choices=["Active", "Stalled", "Waiting", "Blocked", "Done"])
+    p_set.add_argument("--machine")
+    p_set.add_argument("--ai")
+    p_set.add_argument("--location")
+    p_set.add_argument("--next")
+    p_set.add_argument("--blocker")
+    p_set.add_argument("--date")
+
+    p_serve = sub.add_parser("serve", help="Serve the visual dashboard locally")
+    p_serve.add_argument("--port", type=int)
+
+    sub.add_parser("sync", help="Sync per-machine state file via git")
+
+    args = parser.parse_args()
+    cfg = load_config()
+    if args.command == "scan":
+        scan_repos(cfg)
+    elif args.command == "prompt":
+        cmd_prompt()
+    elif args.command == "board":
+        cmd_board(args)
+    elif args.command == "set":
+        cmd_set(args)
+    elif args.command == "serve":
+        cmd_serve(args)
+    elif args.command == "sync":
+        cmd_sync(args)
+
+
+if __name__ == "__main__":
+    main()
