@@ -1,6 +1,6 @@
-state.json
-config.json
 *.log
+*.pyc
 .DS_Store
 __pycache__/
-*.pyc
+config.json
+state.json

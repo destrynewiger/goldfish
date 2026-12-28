@@ -10,20 +10,33 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import goldfish_threads as threads
 
 CONFIG_DIR = Path.home() / ".config" / "goldfish"
 CONFIG_PATH = CONFIG_DIR / "config.json"
 STATE_PATH = CONFIG_DIR / "state.json"
+MINE_PATH = CONFIG_DIR / "threads.json"      # Threads on this computer.
+WAITING_PATH = CONFIG_DIR / "waiting.json"  # Threads on all computers, from the hub.
+DONE_PATH = CONFIG_DIR / "done.json"        # Threads you closed.
+NUDGE_PATH = CONFIG_DIR / "nudge"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DASHBOARD_PATH = REPO_ROOT / "dashboard" / "index.html"
 
 DEFAULT_CONFIG = {
     "machine_name": "auto",
-    "scan_dirs": ["~/dev", "~/dev/personal", "~/dev/byteport", "~/projects"],
+    "scan_dirs": ["~/dev", "~/dev/personal", "~/dev/byteport", "~/projects", "~/Projects", "~/Developer", "~/Work"],
     "stale_days": 5,
     "port": 4747,
     "sync_repo": "",
+    "machines": [],   # On the hub only: ssh names of the other computers.
+    "viewers": [],    # On the hub only: which of them get the full list back.
+    "nudge_hour": 9,  # macOS: one notification a day at or after this hour. -1 turns it off.
 }
 
 
@@ -79,7 +92,7 @@ def scan_repos(cfg):
     machine = get_machine_name(cfg)
     today = datetime.date.today()
     stale_days = int(cfg.get("stale_days", 5))
-    found = 0
+    found, seen = 0, set()
 
     for raw_dir in cfg.get("scan_dirs", []):
         base = Path(os.path.expanduser(raw_dir))
@@ -89,6 +102,10 @@ def scan_repos(cfg):
         for path in candidates:
             if not path.is_dir() or not (path / ".git").exists():
                 continue
+            st = path.stat()
+            if (st.st_dev, st.st_ino) in seen:  # ~/projects and ~/Projects are one folder on a Mac.
+                continue
+            seen.add((st.st_dev, st.st_ino))
             found += 1
             branch = run_git(path, ["rev-parse", "--abbrev-ref", "HEAD"]) or "detached"
             dirty = len([line for line in run_git(path, ["status", "--porcelain"]).splitlines() if line.strip()])
@@ -154,15 +171,109 @@ def cmd_set(args):
 
 def cmd_prompt():
     cwd = Path.cwd()
+    n = sum(x["why"] == "needs you" for x in waiting())
+    note = f" {n} waiting" if n else ""
     repo_root = run_git(cwd, ["rev-parse", "--show-toplevel"])
     if repo_root:
         name = Path(repo_root).name
         branch = run_git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]) or "detached"
-        dirty = len([l for l in run_git(cwd, ["status", "--porcelain"]).splitlines() if l.strip()])
-        mark = "*" if dirty else ""
-        print(f"goldfish:{name}:{branch}{mark}")
+        mark = "*" if run_git(cwd, ["status", "--porcelain", "-uno"]) else ""
+        print(f"goldfish:{name}:{branch}{mark}{note}")
     else:
-        print("goldfish")
+        print(f"goldfish{note}")
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    """Write to a temp file, then swap, so a crash never leaves half a file. Only you can read it."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def waiting():
+    """Every thread that waits, newest first. Uses the list from the hub when it is there."""
+    done = read_json(DONE_PATH, {})
+    mine = read_json(MINE_PATH, [])
+    me = get_machine_name(load_config())
+    others = [x for x in read_json(WAITING_PATH, []) if x["machine"] != me]
+    return sorted((x for x in mine + others if done.get(x["id"], 0) < x["at"]), key=lambda x: -x["at"])
+
+
+def ssh(host, args, data=None):
+    out = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, "~/.local/bin/goldfish " + args],
+                         input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
+    return out.stdout if out.returncode == 0 else None
+
+
+def cmd_threads(cfg):
+    """Scan this computer. On the hub, also collect the others and send the full list to the viewers."""
+    write_json(MINE_PATH, threads.scan(get_machine_name(cfg), read_json(DONE_PATH, {})))
+    if cfg.get("machines"):
+        done, old, everyone = read_json(DONE_PATH, {}), read_json(WAITING_PATH, []), []
+        for host in cfg["machines"]:
+            try:
+                got = json.loads(ssh(host, "export") or "null")
+            except (ValueError, subprocess.SubprocessError, OSError):
+                got = None
+            if got is None:  # Offline. Keep what it said last time.
+                everyone += [x for x in old if x.get("host") == host]
+                print(f"goldfish: {host} did not answer, so its last list stays")
+                continue
+            everyone += [dict(x, host=host) for x in got["threads"]]
+            for k, v in got["done"].items():
+                done[k] = max(v, done.get(k, 0))
+        write_json(DONE_PATH, done)
+        write_json(WAITING_PATH, everyone)
+        pack = json.dumps({"threads": waiting(), "done": done})
+        for host in cfg.get("viewers", []):
+            try:
+                ssh(host, "import", pack)
+            except (subprocess.SubprocessError, OSError):
+                pass
+    items = waiting()
+    print(f"goldfish: {sum(x['why'] == 'needs you' for x in items)} thread(s) wait for you")
+    nudge(cfg, items)
+
+
+def nudge(cfg, items):
+    n = sum(x["why"] == "needs you" for x in items)
+    hour, day = int(cfg.get("nudge_hour", 9)), datetime.date.today().isoformat()
+    if sys.platform != "darwin" or hour < 0 or not n or datetime.datetime.now().hour < hour:
+        return
+    if NUDGE_PATH.exists() and NUDGE_PATH.read_text() == day:
+        return
+    NUDGE_PATH.write_text(day)
+    subprocess.run(["osascript", "-e", f'display notification "Type: goldfish waiting" with title "Goldfish: {n} threads wait for you"'],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+
+
+def cmd_done(args):
+    done, items = read_json(DONE_PATH, {}), {x["id"]: x for x in waiting()}
+    for i in args.id:
+        if i not in items:
+            print(f"{i} is not on the list")
+            continue
+        done[i] = int(time.time())
+        print(f"Closed: {items[i]['title']}")
+    write_json(DONE_PATH, done)
+
+
+def cmd_import():
+    pack = json.load(sys.stdin)
+    done = read_json(DONE_PATH, {})
+    for k, v in pack["done"].items():
+        done[k] = max(int(v), done.get(k, 0))
+    write_json(DONE_PATH, done)
+    write_json(WAITING_PATH, pack["threads"])
 
 
 def cmd_board(args):
@@ -211,7 +322,7 @@ def cmd_serve(args):
                 self.end_headers()
                 self.wfile.write(body)
             elif self.path == "/api/state":
-                body = json.dumps(load_state()).encode("utf-8")
+                body = json.dumps(dict(load_state(), waiting=waiting())).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
@@ -271,6 +382,15 @@ def main():
     p_set.add_argument("--blocker")
     p_set.add_argument("--date")
 
+    p_wait = sub.add_parser("waiting", help="Show the AI threads that wait for you, on all computers")
+    p_wait.add_argument("--all", action="store_true")
+    p_wait.add_argument("--json", action="store_true")
+    p_done = sub.add_parser("done", help="Close a thread on the waiting list")
+    p_done.add_argument("id", nargs="+")
+    sub.add_parser("threads", help="Scan AI threads now")
+    sub.add_parser("export", help="Used by the hub")
+    sub.add_parser("import", help="Used by the hub")
+
     p_serve = sub.add_parser("serve", help="Serve the visual dashboard locally")
     p_serve.add_argument("--port", type=int)
 
@@ -280,6 +400,18 @@ def main():
     cfg = load_config()
     if args.command == "scan":
         scan_repos(cfg)
+        cmd_threads(cfg)
+    elif args.command == "threads":
+        cmd_threads(cfg)
+    elif args.command == "waiting":
+        items = waiting()
+        print(json.dumps(items, indent=1)) if args.json else threads.show(items, 10 ** 6 if args.all else 10)
+    elif args.command == "done":
+        cmd_done(args)
+    elif args.command == "export":
+        print(json.dumps({"threads": read_json(MINE_PATH, []), "done": read_json(DONE_PATH, {})}))
+    elif args.command == "import":
+        cmd_import()
     elif args.command == "prompt":
         cmd_prompt()
     elif args.command == "board":

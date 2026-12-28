@@ -4,9 +4,15 @@
     "~/dev",
     "~/dev/personal",
     "~/dev/byteport",
-    "~/projects"
+    "~/projects",
+    "~/Projects",
+    "~/Developer",
+    "~/Work"
   ],
   "stale_days": 5,
   "port": 4747,
-  "sync_repo": ""
+  "sync_repo": "",
+  "machines": [],
+  "viewers": [],
+  "nudge_hour": 9
 }
