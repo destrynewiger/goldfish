@@ -97,6 +97,12 @@
     .pill.Blocked { background: var(--blocked); }
     .pill.Waiting { background: var(--waiting); }
     .pill.Done { background: var(--done); }
+    h2 { font-size: 16px; margin: 28px 0 12px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-left: 5px solid var(--waiting); border-radius: 8px; padding: 12px 16px; margin-bottom: 10px; }
+    .card.cut { border-left-color: var(--stalled); }
+    .card b { font-size: 15px; }
+    .card p { margin: 6px 0; font-size: 15px; }
+    .card small { color: var(--muted); }
     .empty { padding: 32px; text-align: center; color: var(--muted); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
   </style>
@@ -107,6 +113,8 @@
       <h1><span>goldfish</span> board</h1>
       <div class="meta" id="meta">Loading...</div>
     </header>
+    <section id="waiting"></section>
+    <h2>Projects</h2>
     <div class="controls">
       <input id="search" type="search" placeholder="Filter project, machine, AI, next step">
       <select id="statusFilter">
@@ -189,10 +197,21 @@
       `).join("");
     }
 
+    function renderWaiting(list) {
+      const age = at => { const h = (Date.now() / 1000 - at) / 3600; return h < 48 ? Math.round(h) + " hours" : Math.round(h / 24) + " days"; };
+      const asks = list.filter(x => x.why === "needs you"), cut = list.filter(x => x.why !== "needs you");
+      const card = x => `<div class="card ${x.why === "needs you" ? "" : "cut"}"><b>${esc(x.title)}</b><p>${esc(x.ask)}</p>
+        <small>${age(x.at)} ago. ${esc(x.ai)} on ${esc(x.machine)}. Finished? Run <span class="mono">goldfish done ${esc(x.id)}</span></small></div>`;
+      document.getElementById("waiting").innerHTML =
+        `<h2>${asks.length} waiting for you</h2>` + (asks.map(card).join("") || `<div class="empty">Nothing waits for you.</div>`) +
+        (cut.length ? `<h2>${cut.length} cut off in the middle</h2>` + cut.map(card).join("") : "");
+    }
+
     async function load() {
       try {
         const res = await fetch("/api/state", { cache: "no-store" });
         const data = await res.json();
+        renderWaiting(data.waiting || []);
         allItems = Object.values(data.projects || {});
         document.getElementById("meta").textContent = `${allItems.length} tracked | updated ${data.updated_at || "never"}`;
         fillSelect(document.getElementById("machineFilter"), allItems.map(x => x.machine), "All machines");

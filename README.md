@@ -2,8 +2,11 @@
 
 Open-source, zero-dependency project tracker and background launch agent for people working across multiple machines and multiple AIs.
 
-It does three things automatically:
+**Start here: `goldfish waiting`.** It lists the AI threads that stopped and wait for you, on all your computers. Each one shows the exact question that you did not answer.
 
+It does four things automatically:
+
+0. Finds Claude Code and Codex threads that ended with a question, a request or a crash, and that nobody answered for two hours. It reads the session files on your own disk. It uses no AI and no tokens.
 1. Runs a lightweight background agent every 15 minutes (`launchd` on macOS, `systemd --user` on Linux) to scan your git repos for branch, dirty files, and last commit date.
 2. Adds a compact `goldfish` badge to every terminal prompt (for example `[goldfish:my-app:wip/oakland*]`) so you always see what project and branch you are in.
 3. Serves a single-page visual board on localhost port `4747` and prints a Markdown board in chat or terminal.
@@ -104,7 +107,7 @@ The installer copies `config.example.json` to `~/.config/goldfish/config.json`. 
 ```json
 {
   "machine_name": "oakland",
-  "scan_dirs": ["~/dev", "~/dev/personal", "~/dev/byteport", "~/projects"],
+  "scan_dirs": ["~/dev", "~/projects", "~/Developer"],
   "stale_days": 5,
   "port": 4747,
   "sync_repo": ""
@@ -112,6 +115,23 @@ The installer copies `config.example.json` to `~/.config/goldfish/config.json`. 
 ```
 
 Setting `machine_name` explicitly prevents duplicate entries when a hostname changes (for example, `oakland` instead of `alexs-mac-mini`).
+
+## One waiting list for all computers
+
+Pick one computer that is always on as the hub. In its `config.json`, list the ssh names of the others:
+
+```json
+{ "machine_name": "Mac mini", "machines": ["macbook", "hp"], "viewers": ["macbook"] }
+```
+
+Every 15 minutes the hub collects the lists over ssh, and sends the full list to the `viewers`. Nothing goes to a cloud service.
+
+- `goldfish waiting` shows the list. `goldfish waiting --all` shows everything.
+- `goldfish done ID` closes a thread. It comes back only if the thread changes.
+- Your prompt shows the count, for example `[goldfish:my-app:main 7 waiting]`.
+- On a Mac, one notification a day comes at `nudge_hour`. Use `-1` to turn it off.
+
+It hides long keys and passwords in the text that it shows. It cannot see chats that live only on a website, such as Gemini, Grokbot, or ChatGPT and Claude in the browser.
 
 ## Optional: Cross-Machine Sync via Git
 

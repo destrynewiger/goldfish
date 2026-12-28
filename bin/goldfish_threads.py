@@ -19,7 +19,8 @@ TAIL = 900           # An ask sits at the end of a reply.
 ASK = re.compile(
     r"\b(need(s|ed)? (you|your|a yes|approval|permission|input)|your (yes|approval|call|decision|go-ahead|input)|"
     r"waiting (for|on) you|blocked|say (yes|the word|go)|approve|sign in|log in|let me know|tell me|reply with|"
-    r"want me to|should i|would you like|do you want|which (one|option)|confirm|once you|if you want|send me|paste)\b", re.I)
+    r"want me to|should i|would you like|do you want|which (one|option)|confirm|send me|paste)\b", re.I)
+NOT_ASK = re.compile(r"\b(I (did not|didn't|won't|will not|cannot|can't) (sign|log|approve|confirm|paste)|if you want|ask for any)\b", re.I)
 SECRET = re.compile(r"(?i)((?:password|passcode|secret|token|api[ _-]?key|code)\s*(?:is|:|=)\s*)\S+|\b(?=\S*\d)[A-Za-z0-9_\-]{24,}\b")
 SKIP_ENTRY = ("sdk-cli", "sdk-ts", "sdk-py")   # Jobs that a script started. Nobody waits for these.
 
@@ -36,7 +37,7 @@ def the_ask(text):
     text = clean(text)[-TAIL:]
     parts = [re.sub(r"\s+", " ", p).strip(" -") for p in re.split(r"(?<=[.?!])\s+|\n+", text)]
     parts = [p for p in parts if len(p) > 8]
-    for want in (lambda p: p.endswith("?"), ASK.search):
+    for want in (lambda p: p.endswith("?"), lambda p: ASK.search(p) and not NOT_ASK.search(p)):
         hits = [p for p in parts if want(p)]
         if hits:
             return hits[-1][:220]
@@ -113,7 +114,7 @@ def scan(machine, done, now=None):
             t = reader(path)
         except OSError:
             continue
-        if t["skip"] or not t["last"] or not (t["first"] or t["title"]):
+        if t["skip"] or not t["last"] or not (t["first"] or t["title"]) or t["cwd"].startswith(("/tmp", "/private/tmp")):
             continue
         if t["last"] == "user":
             why, ask = "cut off", "The AI stopped in the middle. Open it and say: continue."
@@ -124,9 +125,10 @@ def scan(machine, done, now=None):
         tid = hashlib.sha1((machine + path).encode()).hexdigest()[:6]
         if done.get(tid, 0) >= int(when):
             continue
-        title = re.sub(r"\s+", " ", clean(t["title"] or t["first"])).strip()[:90]
+        first = re.sub(r"(?s)^\W*Files mentioned by the user.*?My request[^\n]*\n", "", t["first"]) or t["first"]
+        title = re.sub(r"\s+", " ", clean(t["title"] or first)).strip()[:90]
         found.append({"id": tid, "why": why, "title": title, "ask": ask, "machine": machine, "ai": t["ai"],
-                      "folder": t["cwd"].replace(HOME, "~"), "at": int(when)})
+                      "folder": "" if "scratch" in t["cwd"] else t["cwd"].replace(HOME, "~"), "at": int(when)})
     # The same job often runs again and again. Keep the newest thread with the same title.
     best = {}
     for x in sorted(found, key=lambda x: x["at"]):
@@ -151,7 +153,7 @@ def show(items, limit=10):
     for x in order[:limit]:
         print(f"{x['id']}  {age(x['at']):>4}  {x['title']}")
         print(f"        {x['ask']}")
-        print(f"        {x['ai']} on {x['machine']}, in {x['folder'] or 'no folder'}\n")
+        print(f"        {x['ai']} on {x['machine']}" + (f", in {x['folder']}" if x["folder"] else "") + "\n")
     if len(order) > limit:
         print(f"{len(order) - limit} more: goldfish waiting --all")
     print("Finished with one? goldfish done ID [ID...]")
